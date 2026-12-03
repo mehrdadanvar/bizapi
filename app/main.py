@@ -74,8 +74,8 @@ async def lifespan(app: FastAPI):
 
 async def run_refresh_job():
     log.info("weekly refresh starting")
-    results = run_refresh()
-    log.info("weekly refresh done: %s", results)
+    results = await asyncio.to_thread(run_refresh, None, "cron")
+    log.info("weekly refresh done: %s", results.get("totals") if isinstance(results, dict) else results)
     return results
 
 
@@ -306,8 +306,53 @@ def outreach_queue(
 @app.post("/refresh", dependencies=[Depends(require_key)])
 async def trigger_refresh(source: str | None = Query(None)):
     import asyncio
-    results = await asyncio.to_thread(run_refresh, source)
-    return {"triggered_by": "manual", "results": results}
+    run = await asyncio.to_thread(run_refresh, source, "manual")
+    return {"triggered_by": "manual", "totals": run["totals"], "sources": run["sources"]}
+
+
+@app.get("/analytics/runs", dependencies=[Depends(require_key)])
+def analytics_runs(limit: int = Query(10, ge=1, le=100)):
+    """One record per refresh run, newest first, with harvest totals."""
+    runs = list(get_db()["refresh_runs"].find({}, {"sources": 0}, limit=limit)
+                .sort("started_at", -1))
+    for r in runs:
+        r["_id"] = str(r["_id"])
+    return {"runs": runs}
+
+
+@app.get("/analytics/runs/{run_id}", dependencies=[Depends(require_key)])
+def analytics_run(run_id: str):
+    from bson import ObjectId
+    r = get_db()["refresh_runs"].find_one({"_id": ObjectId(run_id)})
+    if not r:
+        raise HTTPException(404, "run not found")
+    r["_id"] = str(r["_id"])
+    return r
+
+
+@app.get("/analytics/weekly", dependencies=[Depends(require_key)])
+def analytics_weekly(weeks: int = Query(12, ge=1, le=52)):
+    """Harvest aggregated per ISO week: businesses gained, contacts gained."""
+    pipeline = [
+        {"$group": {
+            "_id": {"year": {"$isoWeekYear": "$started_at"}, "week": {"$isoWeek": "$started_at"}},
+            "runs": {"$sum": 1},
+            "first_run": {"$min": "$started_at"}, "last_run": {"$max": "$started_at"},
+            "crawled_minutes": {"$sum": "$duration_s"},
+            "pulled": {"$sum": "$totals.pulled"},
+            "new_businesses": {"$sum": "$totals.new_docs"},
+            "new_active": {"$sum": "$totals.new_active"},
+            "new_phones": {"$sum": "$totals.new_phones"},
+            "new_emails": {"$sum": "$totals.new_emails"},
+            "new_websites": {"$sum": "$totals.new_websites"},
+        }},
+        {"$sort": {"_id.year": -1, "_id.week": -1}},
+        {"$limit": weeks},
+    ]
+    out = list(get_db()["refresh_runs"].aggregate(pipeline))
+    for w in out:
+        w["crawled_minutes"] = round(w.get("crawled_minutes", 0) / 60, 1)
+    return {"weeks": out}
 
 
 @app.get("/refresh/status", dependencies=[Depends(require_key)])

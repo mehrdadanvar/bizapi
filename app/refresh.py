@@ -782,28 +782,104 @@ ALL_SOURCES = {
     "langley_city": None,  # requires an interactive browser session (CityViz app) - run manually
 }
 
+# which municipalities each source owns - used to measure its harvest
+SOURCE_MUNICIPALITIES = {
+    "vancouver": ["Vancouver"],
+    "burnaby": ["Burnaby"],
+    "surrey": ["Surrey"],
+    "coquitlam": ["Coquitlam"],
+    "newwestminster": ["New Westminster"],
+    "portmoody": ["Port Moody"],
+    "langley_township": ["Langley Township"],
+    "mapleridge": ["Maple Ridge"],
+    "westvancouver": ["West Vancouver"],
+    "dnv": ["District of North Vancouver"],
+    "cnv_monthly": ["City of North Vancouver"],
+    "richmond": ["Richmond"],
+    "langley_city": ["Langley City"],
+}
 
-def run_refresh(source: str | None = None) -> list[dict]:
+HARVEST_FIELDS = ("docs", "active", "phones", "emails", "websites")
+
+
+def snapshot(c, municipalities):
+    """Count docs / active / contact coverage for the given municipalities."""
+    res = list(c.aggregate([
+        {"$match": {"municipality": {"$in": municipalities}}},
+        {"$group": {"_id": None,
+                    "docs": {"$sum": 1},
+                    "active": {"$sum": {"$cond": ["$is_active", 1, 0]}},
+                    "phones": {"$sum": {"$cond": [{"$gt": [{"$size": {"$ifNull": ["$phones", []]}}, 0]}, 1, 0]}},
+                    "emails": {"$sum": {"$cond": [{"$gt": [{"$size": {"$ifNull": ["$emails", []]}}, 0]}, 1, 0]}},
+                    "websites": {"$sum": {"$cond": [{"$and": [
+                        {"$ifNull": ["$website", False]}, {"$ne": ["$website", ""]}]}, 1, 0]}}}},
+    ]))
+    r = res[0] if res else {}
+    r.pop("_id", None)
+    return r
+
+
+def harvest_delta(before, after):
+    return {f"new_{k}": after.get(k, 0) - before.get(k, 0) for k in HARVEST_FIELDS}
+
+
+def run_refresh(source: str | None = None, trigger: str = "manual") -> dict:
+    """Refresh one or all sources. Every run is recorded in refresh_runs with
+    per-source harvest analytics (new docs, active, phones, emails, websites)."""
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
     col = client[DB_NAME][COLLECTION]
     db = client[DB_NAME]
+    runs = db["refresh_runs"]
     names = [source] if source else list(ALL_SOURCES)
-    results = []
+    started = datetime.now(timezone.utc)
+    source_results = []
     for name in names:
+        muns = SOURCE_MUNICIPALITIES.get(name, [])
+        before = snapshot(col, muns)
         fn = ALL_SOURCES.get(name)
-        if fn is None:
-            results.append({"source": name, "skipped": True,
-                            "note": "manual source (interactive browser or postback) - not automated"})
-            continue
         t0 = time.time()
-        try:
-            res = fn(col, db)
-            res["seconds"] = round(time.time() - t0, 1)
-            log.info("refresh %s: %s", name, res)
-        except Exception as e:  # noqa: BLE001
-            log.exception("refresh %s failed", name)
-            res = {"source": name, "error": str(e)[:300], "seconds": round(time.time() - t0, 1)}
-        results.append(res)
+        if fn is None:
+            res = {"source": name, "skipped": True,
+                   "note": "manual source (interactive browser or postback) - not automated"}
+        else:
+            try:
+                res = fn(col, db)
+                log.info("refresh %s: %s", name, res)
+            except Exception as e:  # noqa: BLE001
+                log.exception("refresh %s failed", name)
+                res = {"source": name, "error": str(e)[:300]}
+        res["seconds"] = round(time.time() - t0, 1)
+        after = snapshot(col, muns)
+        res.update(harvest_delta(before, after))
+        res["in_db_after"] = after
+        source_results.append(res)
         polite_sleep()
+
+    finished = datetime.now(timezone.utc)
+    def _sum(field):
+        return sum(r.get(field, 0) or 0 for r in source_results)
+    totals = {
+        "pulled": _sum("pulled"),
+        "upserted": _sum("upserted"),
+        "new_docs": _sum("new_docs"),
+        "new_active": _sum("new_active"),
+        "new_phones": _sum("new_phones"),
+        "new_emails": _sum("new_emails"),
+        "new_websites": _sum("new_websites"),
+        "skipped": sum(1 for r in source_results if r.get("skipped")),
+        "errors": sum(1 for r in source_results if r.get("error")),
+    }
+    run_doc = {
+        "started_at": started,
+        "finished_at": finished,
+        "duration_s": round((finished - started).total_seconds(), 1),
+        "trigger": trigger,
+        "sources_run": names,
+        "totals": totals,
+        "sources": source_results,
+        "db_totals_after": snapshot(col, list(SOURCE_MUNICIPALITIES.values())),
+    }
+    runs.insert_one(run_doc)
+    run_doc["_id"] = str(run_doc.pop("_id"))
     client.close()
-    return results
+    return run_doc
