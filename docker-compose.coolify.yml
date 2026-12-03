@@ -1,0 +1,12 @@
+services:
+  bizapi:
+    image: bizapi:latest
+    restart: unless-stopped
+    pull_policy: never
+    environment:
+      - MONGO_URI=${MONGO_URI}
+      - API_KEY=${API_KEY}
+      - REFRESH_CRON=${REFRESH_CRON}
+      - SOURCE_DELAY=${SOURCE_DELAY}
+    ports:
+      - "8899:8080"

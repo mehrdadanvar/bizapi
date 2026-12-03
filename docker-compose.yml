@@ -3,9 +3,9 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      - MONGO_URI=${MONGO_URI:-mongodb://cmkb-admin:cmkb-dev-password@127.0.0.1:27017/?authSource=admin}
-      - API_KEY=${API_KEY:-}
-      - REFRESH_CRON=${REFRESH_CRON:-0 4 * * 0}
-      - SOURCE_DELAY=${SOURCE_DELAY:-0.4}
+      - MONGO_URI=${MONGO_URI}
+      - API_KEY=${API_KEY}
+      - REFRESH_CRON=${REFRESH_CRON}
+      - SOURCE_DELAY=${SOURCE_DELAY}
     ports:
       - "8899:8080"
