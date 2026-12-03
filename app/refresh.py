@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -823,9 +824,21 @@ def harvest_delta(before, after):
     return {f"new_{k}": after.get(k, 0) - before.get(k, 0) for k in HARVEST_FIELDS}
 
 
+_REFRESH_LOCK = threading.Lock()
+
+
 def run_refresh(source: str | None = None, trigger: str = "manual") -> dict:
     """Refresh one or all sources. Every run is recorded in refresh_runs with
     per-source harvest analytics (new docs, active, phones, emails, websites)."""
+    if not _REFRESH_LOCK.acquire(blocking=False):
+        return {"error": "another refresh is already running", "totals": {}}
+    try:
+        return _run_refresh_impl(source, trigger)
+    finally:
+        _REFRESH_LOCK.release()
+
+
+def _run_refresh_impl(source: str | None = None, trigger: str = "manual") -> dict:
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
     col = client[DB_NAME][COLLECTION]
     db = client[DB_NAME]
@@ -869,6 +882,7 @@ def run_refresh(source: str | None = None, trigger: str = "manual") -> dict:
         "skipped": sum(1 for r in source_results if r.get("skipped")),
         "errors": sum(1 for r in source_results if r.get("error")),
     }
+    all_muns = sorted({m for ms in SOURCE_MUNICIPALITIES.values() for m in ms})
     run_doc = {
         "started_at": started,
         "finished_at": finished,
@@ -877,7 +891,7 @@ def run_refresh(source: str | None = None, trigger: str = "manual") -> dict:
         "sources_run": names,
         "totals": totals,
         "sources": source_results,
-        "db_totals_after": snapshot(col, list(SOURCE_MUNICIPALITIES.values())),
+        "db_totals_after": snapshot(col, all_muns),
     }
     runs.insert_one(run_doc)
     run_doc["_id"] = str(run_doc.pop("_id"))
