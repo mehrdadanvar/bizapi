@@ -688,19 +688,26 @@ def refresh_cnv(col, db, workdir="/tmp/bizapi"):
     st = get_state(db, src)
     seen_links = set(st.get("seen_links", []))
     html = get_text(page_url)
-    links = set(re.findall(r'href="(/-/media/City-of-North-Vancouver/Documents/Business-Licences/Monthly-Update-of-New-Businesses/[^"]+\.pdf)"', html, re.I))
-    new_links = links - seen_links
+    raw_links = set(re.findall(r'href="(/-/media/City-of-North-Vancouver/Documents/Business-Licences/Monthly-Update-of-New-Businesses/[^"]+\.pdf)"', html, re.I))
+    # CNV serves the same links with different percent-encodings between loads:
+    # compare on decoded, lowercased path; store one canonical form.
+    canon = {urlparse.unquote(l).lower(): l for l in raw_links}
+    seen_canon = {urlparse.unquote(l).lower() for l in seen_links}
+    new_links = [c for c in canon if c not in seen_canon]
     if not new_links:
-        set_state(db, src, seen_links=list(links))
-        return {"source": src, "skipped": True, "note": f"no new monthly PDFs ({len(links)} known)"}
+        set_state(db, src, seen_links=list(seen_links))
+        return {"source": src, "skipped": True, "note": f"no new monthly PDFs ({len(seen_canon)} known)"}
     parsed = 0
     docs = []
-    for link in sorted(new_links):
+    downloaded_ok = []
+    for c in sorted(new_links):
+        link = canon[c]
         try:
-            pdf_bytes = get_text("https://www.cnv.org" + link.replace(" ", "%20"))
+            pdf_bytes = get_text("https://www.cnv.org" + urlparse.quote(link, safe="/%"))
         except Exception as e:  # noqa: BLE001
             log.warning("cnv pdf download failed %s: %s", link, e)
-            continue
+            continue  # NOT marked seen - retried next run
+        downloaded_ok.append(link)
         residency = "non-resident" if "non-resident" in link.lower() else "resident"
         for cells in _pdf_extract_rows(pdf_bytes):
             if len(cells) < 3 or not cells[0]:
@@ -719,10 +726,11 @@ def refresh_cnv(col, db, workdir="/tmp/bizapi"):
             })
             docs.append(d)
             parsed += 1
-        seen_links.add(link)
+        seen_links.update(urlparse.unquote(l).lower() for l in downloaded_ok)
     n = upsert_many(col, docs)
     set_state(db, src, seen_links=list(seen_links), rows=parsed, upserted=n)
-    return {"source": src, "pulled": parsed, "upserted": n, "note": f"{len(new_links)} new PDFs"}
+    return {"source": src, "pulled": parsed, "upserted": n,
+            "note": f"{len(downloaded_ok)}/{len(new_links)} PDFs parsed OK"}
 
 
 def refresh_richmond(col, db, workdir="/tmp/bizapi"):
