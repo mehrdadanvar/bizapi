@@ -631,18 +631,51 @@ CNV_BASE = "https://www.cnv.org/-/media/City-of-North-Vancouver/Documents/Busine
 
 
 def _pdf_extract_rows(pdf_bytes):
+    """Parse CNV monthly licence PDFs: fixed 4 columns (name/dba/address/description),
+    boundaries taken from each page's header row."""
     try:
-        import pdfplumber
         import io
+        import pdfplumber
         rows = []
+        skip_re = re.compile(r"^(Page \d+ of|CITY OF NORTH|BUSINESS LICENCES|BUSINESS NAME|ISSUED|as of)", re.I)
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             for page in pdf.pages:
-                tables = page.extract_tables() or []
-                for t in tables:
-                    for row in t:
-                        cells = [(c or "").replace("\n", " ").strip() for c in row]
-                        if len(cells) >= 3 and any(cells):
-                            rows.append(cells)
+                words = page.extract_words()
+                hdr = next((w for w in words if w["text"] == "NAME" and w["x0"] < 120), None)
+                if not hdr:
+                    continue
+                hw = [w for w in words if abs(w["top"] - hdr["top"]) < 3]
+                b2 = next((w["x0"] for w in hw if w["text"] == "DBA"), None)
+                b3 = next((w["x0"] for w in hw if w["text"] == "ADDRESS"), None)
+                b4 = next((w["x0"] for w in hw if w["text"] == "DESCRIPTION"), None)
+                if not all((b2, b3, b4)):
+                    continue
+                body = [w for w in words if w["top"] > hdr["top"] + 2]
+                lines = {}
+                for w in body:
+                    lines.setdefault(round(w["top"] / 3), []).append(w)
+                cur = ["", "", "", ""]
+
+                def flush():
+                    if cur[0] and not skip_re.search(cur[0]):
+                        rows.append([c.strip() for c in cur])
+
+                for k in sorted(lines):
+                    ws = sorted(lines[k], key=lambda w: w["x0"])
+                    if ws[0]["x0"] < b2 - 2:
+                        flush()
+                        cur = ["", "", "", ""]
+                    for w in ws:
+                        if w["x0"] < b2:
+                            c = 0
+                        elif w["x0"] < b3:
+                            c = 1
+                        elif w["x0"] < b4:
+                            c = 2
+                        else:
+                            c = 3
+                        cur[c] = (cur[c] + " " + w["text"]).strip() if cur[c] else w["text"]
+                flush()
         return rows
     except Exception as e:  # noqa: BLE001
         log.warning("cnv pdf parse failed: %s", e)
