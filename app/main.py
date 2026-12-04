@@ -231,7 +231,9 @@ Interactive docs for humans: {base}/docs (OpenAPI at {base}/openapi.json).
 
 @app.get("/", response_class=PlainTextResponse, include_in_schema=False)
 def root(request: Request):
-    base = str(request.base_url).rstrip("/")
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("host") or request.url.netloc
+    base = f"{proto}://{host}"
     return LLM_API_GUIDE.format(base=base)
 
 
