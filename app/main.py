@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from pymongo import ASCENDING, MongoClient
 
@@ -154,6 +154,87 @@ def build_filter(
 
 
 # --------------------------------------------------------------------- routes
+LLM_API_GUIDE = """# Metro Vancouver Business Database API
+
+You are reading the machine-readable guide for this REST API. It catalogs
+licensed businesses from 13 Metro Vancouver municipalities (Vancouver, Surrey,
+Burnaby, Richmond, Coquitlam, Langley City/Township, New Westminster, Port Moody,
+Maple Ridge, West Vancouver, City & District of North Vancouver), refreshed
+weekly from official municipal sources. Records include licence info, address,
+coordinates and - where the municipality publishes them - phone numbers, emails
+and websites.
+
+## Base URL & auth
+
+- Base URL: {base}
+- Every route except `GET /health` and this document requires the header:
+  `X-API-Key: <key>` (ask the user for their key; it is in their project .env as BIZAPI_API_KEY)
+- On auth failure you get 401 {{"detail": "invalid or missing X-API-Key"}}.
+
+## Pagination & sorting
+
+All list routes accept `limit` (1-1000, default 50) and `offset` (default 0)
+and return `{{"total": N, "limit": L, "offset": O, "items": [...]}}`.
+`GET /businesses` accepts `sort=<field>&direction=1|-1` (default business_name).
+
+## Key query filters on GET /businesses
+
+- `municipality=` comma-separated list, e.g. `Burnaby,Surrey`
+- `active=true|false` - licence currently valid
+- `has_phone=true|false`, `has_email=true|false`, `has_website=true|false`
+- `q=` full-text search over business names
+- `licence_number=`, `pitch_type=` (no_site|migrate_static|redesign|skip), `year_opened=`
+
+## Routes
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | /health | liveness + total document count (no auth) |
+| GET | /businesses | filtered, paginated search |
+| GET | /businesses/{{id}} | one full record |
+| POST | /businesses | create a business (manual lead); body: {{"municipality": str, "business_name": str, "address": str?, "phones": [], "emails": [], "website": str?, "note": str?}} |
+| PATCH | /businesses/{{id}} | update any field; also `note`, `contact_status` (new|contacted|replied|won|lost), `pitch_type` |
+| DELETE | /businesses/{{id}} | delete a record |
+| GET | /stats | totals + contact coverage per municipality |
+| GET | /stats/group/{{field}} | aggregate by business_type, status, residency, local_area, postal_code, licence_year, pitch_type; optional `active=true`; optional `limit` |
+| GET | /outreach | prioritised contact queue (active + has contact info, newest first); accepts `municipality`, `limit`, `offset` |
+| POST | /refresh?source=... | trigger a data refresh (all sources if omitted); async-heavy, may take minutes |
+| GET | /refresh/status | per-source last-pull state |
+| GET | /analytics/runs | recent refresh runs with harvest totals |
+| GET | /analytics/runs/{{id}} | one run in full detail |
+| GET | /analytics/weekly | harvest aggregated per ISO week (new businesses, new phones/emails/websites) |
+
+## Record fields
+
+`municipality, licence_number, licence_year, business_name, dba_name, status,
+is_active, business_type, business_subtype, residency (resident|non-resident),
+note, unit, house, street, city, province, country, postal_code, local_area,
+address, lat, lon, employees, issued_date, expired_date, covers_from, covers_to,
+phones[], emails[], website, source_file, source_url, ingested_at` plus optional
+outreach fields you may PATCH: `pitch_type`, `site_score`, `contact_status`.
+
+Dates are ISO strings (YYYY-MM-DD). `phones`/`emails` are arrays (may be empty).
+
+## Example calls (curl)
+
+```
+curl -H "X-API-Key: KEY" "{base}/businesses?municipality=Surrey&active=true&has_phone=true&limit=5"
+curl -H "X-API-Key: KEY" "{base}/outreach?limit=20"
+curl -H "X-API-Key: KEY" "{base}/stats/group/business_type?active=true"
+curl -X PATCH -H "X-API-Key: KEY" -H "Content-Type: application/json" \\
+  -d '{{"contact_status": "contacted", "note": "called, interested"}}' "{base}/businesses/<id>"
+```
+
+Interactive docs for humans: {base}/docs (OpenAPI at {base}/openapi.json).
+"""
+
+
+@app.get("/", response_class=PlainTextResponse, include_in_schema=False)
+def root(request: Request):
+    base = str(request.base_url).rstrip("/")
+    return LLM_API_GUIDE.format(base=base)
+
+
 @app.get("/health")
 def health():
     ok = True
